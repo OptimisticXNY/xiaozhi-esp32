@@ -438,6 +438,24 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+    list(APPEND SOURCES
+        "holofest/holofest_config.cc"
+        "holofest/holofest_display.cc"
+        "holofest/holofest_rtc.cc"
+        "holofest/weather_service.cc"
+        "holofest/festival_registry.cc"
+        "holofest/scene_recipe.cc"
+        "holofest/holofest_art_font.c"
+        "holofest/holo_renderer.cc"
+        "holofest/holofest_stage.cc"
+        "holofest/motion_trigger.cc"
+        "holofest/blow_detector.cc"
+        "holofest/holofest_mcp.cc"
+        "holofest/web_config_server.cc"
+        "holofest/holofest_manager.cc"
+    )
+    list(APPEND INCLUDE_DIRS "holofest")
+    set(HOLOFEST_EMBED_FILES "holofest/web_config_ui.html")
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_43C)
     set(BOARD_DIR "waveshare/esp32-s3-touch-amoled-1.43c")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
@@ -1217,8 +1235,11 @@ endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
+if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_http_server mdns)
+endif()
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${HOLOFEST_EMBED_FILES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES

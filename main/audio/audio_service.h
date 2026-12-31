@@ -143,6 +143,11 @@ public:
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
+    // Lightweight read-only observer for 16kHz microphone PCM input (must never block).
+    using RawInputObserver =
+        std::function<void(const int16_t* pcm, size_t total_samples, int channels)>;
+    void SetRawInputObserver(RawInputObserver observer);
+
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
@@ -159,6 +164,8 @@ private:
     void* opus_decoder_ = nullptr;
     std::mutex decoder_mutex_;
     std::mutex input_resampler_mutex_;
+    std::mutex raw_input_observer_mutex_;
+    RawInputObserver raw_input_observer_;
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
 

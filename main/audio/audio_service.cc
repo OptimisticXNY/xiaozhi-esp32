@@ -228,6 +228,17 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     last_input_time_ = std::chrono::steady_clock::now();
     debug_statistics_.input_count++;
 
+    if (sample_rate == 16000 && !data.empty()) {
+        RawInputObserver observer;
+        {
+            std::lock_guard<std::mutex> lock(raw_input_observer_mutex_);
+            observer = raw_input_observer_;
+        }
+        if (observer) {
+            observer(data.data(), data.size(), codec_->input_channels());
+        }
+    }
+
 #if CONFIG_USE_AUDIO_DEBUGGER
     // 音频调试：发送原始音频数据
     if (audio_debugger_ == nullptr) {
@@ -768,6 +779,11 @@ void AudioService::EnableDeviceAec(bool enable) {
 }
 
 void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
+
+void AudioService::SetRawInputObserver(RawInputObserver observer) {
+    std::lock_guard<std::mutex> lock(raw_input_observer_mutex_);
+    raw_input_observer_ = std::move(observer);
+}
 
 void AudioService::PlaySound(const std::string_view& ogg) {
     if (!codec_->output_enabled()) {

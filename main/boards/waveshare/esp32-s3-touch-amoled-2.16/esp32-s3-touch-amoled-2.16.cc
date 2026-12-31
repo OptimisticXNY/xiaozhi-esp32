@@ -11,8 +11,13 @@
 #include "power_save_timer.h"
 #include "axp2101.h"
 #include "i2c_device.h"
+#include "holofest/holofest_manager.h"
+#include "holofest/holofest_mcp.h"
 
+#include <atomic>
+#include <cstring>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_master.h>
@@ -29,7 +34,11 @@ class Pmic : public Axp2101 {
 public:
     Pmic(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : Axp2101(i2c_bus, addr) {
         WriteReg(0x22, 0b110); // PWRON > OFFLEVEL as POWEROFF Source enable
-        WriteReg(0x27, 0x10);  // hold 4s to power off
+        WriteReg(0x27, 0x10);  // hold 6s to power off, IRQLEVEL = 1.0s
+
+        // Enable PKEY long press (bit 2 = 0x04) & short press (bit 3 = 0x08) IRQ latches for PWR button
+        WriteReg(0x41, ReadReg(0x41) | 0x0C);
+        WriteReg(0x49, 0x0F);  // Clear any stale boot-time PKEY flags
 
         // Disable All DCs but DC1
         WriteReg(0x80, 0x01);
@@ -51,6 +60,16 @@ public:
         WriteReg(0x61, 0x02); // set Main battery precharge current to 50mA
         WriteReg(0x62, 0x08); // set Main battery charger current to 400mA ( 0x08-200mA, 0x09-300mA, 0x0A-400mA )
         WriteReg(0x63, 0x01); // set Main battery term charge current to 25mA
+    }
+
+    // Read & clear latched AXP2101 PWR key IRQ flags (bit 2 = 0x04 PKEY_LONG, bit 3 = 0x08 PKEY_SHORT)
+    uint8_t PollPowerKeyEvents() {
+        uint8_t st = ReadReg(0x49);
+        uint8_t pkey = st & 0x0C;
+        if (pkey != 0) {
+            WriteReg(0x49, pkey);
+        }
+        return pkey;
     }
 };
 
@@ -112,6 +131,71 @@ public:
         // to ensure lvgl objects are created before accessing them
     }
 
+    void SetTouchHandle(esp_lcd_touch_handle_t touch_handle) { touch_handle_ = touch_handle; }
+
+    // Hardware zero-CPU rotation (0/90/180/270) + beam-splitter mirror via CO5300 MADCTL & CST9217 sync.
+    // Verified against esp_lvgl_port_disp.c & Waveshare factory MADCTL=0xA0 (MV=1,MX=0,MY=1):
+    //   Native panel & touch axes (MADCTL=0x00): u=0(Buttons)->479(Type-C), v=0(Speaker)->479(TF).
+    //   Default 0 deg = Buttons on TOP, Type-C on BOTTOM, TF slot on LEFT, Speaker on RIGHT.
+    //   Because CO5300 MADCTL and esp_lcd_touch apply mirror_x(u), mirror_y(v), then swap_xy,
+    //   touch always uses the exact same (swap, mx, my) flags as the CO5300 panel!
+    void SetPrismTransform(int rotation_deg, bool mirror_x, bool mirror_y) {
+        DisplayLockGuard lock(this);
+        bool swap = true, mx = false, my = true;
+        switch (rotation_deg) {
+            case 90:   // Top=TF slot, Bottom=Speaker, Left=Type-C, Right=Buttons
+                swap = false; mx = !mirror_x; my = !mirror_y;
+                break;
+            case 180:  // Top=Type-C, Bottom=Buttons, Left=Speaker, Right=TF slot
+                swap = true;  mx = !mirror_y; my = mirror_x;
+                break;
+            case 270:  // Top=Speaker, Bottom=TF slot, Left=Buttons, Right=Type-C (legacy MADCTL=0x00)
+                swap = false; mx = mirror_x;  my = mirror_y;
+                break;
+            case 0:    // Top=Buttons, Bottom=Type-C, Left=TF slot, Right=Speaker (NEW DEFAULT 0xA0!)
+            default:
+                swap = true;  mx = mirror_y;  my = !mirror_x;
+                break;
+        }
+        if (panel_ != nullptr) {
+            esp_lcd_panel_swap_xy(panel_, swap);
+            esp_lcd_panel_mirror(panel_, mx, my);
+        }
+        if (touch_handle_ != nullptr) {
+            esp_lcd_touch_set_swap_xy(touch_handle_, swap);
+            esp_lcd_touch_set_mirror_x(touch_handle_, mx);
+            esp_lcd_touch_set_mirror_y(touch_handle_, my);
+        }
+        if (lv_screen_active() != nullptr) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+    }
+
+    virtual bool SetEmotion(const char* emotion) override {
+        bool ok = SpiLcdDisplay::SetEmotion(emotion);
+        holofest::HoloFestManager::GetInstance().OnEmotionChanged(emotion);
+        return ok;
+    }
+
+    virtual void SetChatMessage(const char* role, const char* content) override {
+        SpiLcdDisplay::SetChatMessage(role, content);
+        AppendNativeChatBubble(role, content);
+        holofest::HoloFestManager::GetInstance().OnChatMessage(role, content);
+    }
+
+    virtual void ClearChatMessages() override {
+        SpiLcdDisplay::ClearChatMessages();
+        DisplayLockGuard lock(this);
+        if (chat_history_box_ != nullptr) {
+            lv_obj_clean(chat_history_box_);
+        }
+    }
+
+    virtual void SetTheme(Theme* theme) override {
+        SpiLcdDisplay::SetTheme(theme);
+        holofest::HoloFestManager::GetInstance().RefreshStageFonts();
+    }
+
     virtual void SetupUI() override {
         // Call parent SetupUI() first to create all lvgl objects
         SpiLcdDisplay::SetupUI();
@@ -135,8 +219,106 @@ public:
         lv_obj_set_width(notification_label_, kLabelWidth);
         lv_obj_align(status_label_, LV_ALIGN_CENTER, kLabelOffset, 0);
         lv_obj_align(notification_label_, LV_ALIGN_CENTER, kLabelOffset, 0);
+
+        // Enhance XiaoZhi native screen with a comfortable scrollable multi-turn chat log
+        // (strictly hidden behind pure-black HoloFest stage so themes remain 100% minimalist!).
+        if (emoji_box_ != nullptr) {
+            lv_obj_align(emoji_box_, LV_ALIGN_TOP_MID, 0, 56);
+        }
+        if (bottom_bar_ != nullptr) {
+            lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+        chat_history_box_ = lv_obj_create(lv_screen_active());
+        lv_obj_set_size(chat_history_box_, 428, 250);
+        lv_obj_align(chat_history_box_, LV_ALIGN_BOTTOM_MID, 0, -24);
+        lv_obj_set_style_radius(chat_history_box_, 18, 0);
+        lv_obj_set_style_bg_color(chat_history_box_, lv_color_hex(0x070D19), 0);
+        lv_obj_set_style_bg_opa(chat_history_box_, 225, 0);
+        lv_obj_set_style_border_width(chat_history_box_, 1, 0);
+        lv_obj_set_style_border_color(chat_history_box_, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_pad_all(chat_history_box_, 12, 0);
+        lv_obj_set_style_pad_row(chat_history_box_, 10, 0);
+        lv_obj_set_flex_flow(chat_history_box_, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(chat_history_box_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_START);
+        lv_obj_set_scroll_dir(chat_history_box_, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(chat_history_box_, LV_SCROLLBAR_MODE_AUTO);
+
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+        const lv_font_t* page_font = status_label_ != nullptr
+                                         ? lv_obj_get_style_text_font(status_label_, LV_PART_MAIN)
+                                         : nullptr;
+        holofest::HoloFestManager::GetInstance().InitializeStageUi(lv_screen_active(), page_font);
     }
+
+private:
+    void AppendNativeChatBubble(const char* role, const char* content) {
+        if (chat_history_box_ == nullptr || role == nullptr || content == nullptr ||
+            content[0] == '\0') {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        if (!lock) return;
+
+        // Cap at 12 bubbles so internal SRAM & LVGL object tree stay tightly bounded
+        constexpr uint32_t kMaxBubbles = 12;
+        while (lv_obj_get_child_cnt(chat_history_box_) >= kMaxBubbles) {
+            lv_obj_t* oldest = lv_obj_get_child(chat_history_box_, 0);
+            if (oldest != nullptr) {
+                lv_obj_del(oldest);
+            } else {
+                break;
+            }
+        }
+
+        const bool is_user = (std::strcmp(role, "user") == 0);
+        const bool is_sys = (std::strcmp(role, "system") == 0);
+
+        lv_obj_t* row = lv_obj_create(chat_history_box_);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row,
+                              is_user ? LV_FLEX_ALIGN_END
+                                      : (is_sys ? LV_FLEX_ALIGN_CENTER : LV_FLEX_ALIGN_START),
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t* bubble = lv_obj_create(row);
+        lv_obj_remove_style_all(bubble);
+        lv_obj_set_size(bubble, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_max_width(bubble, 348, 0);
+        lv_obj_set_style_radius(bubble, 12, 0);
+        lv_obj_set_style_pad_top(bubble, 7, 0);
+        lv_obj_set_style_pad_bottom(bubble, 7, 0);
+        lv_obj_set_style_pad_left(bubble, 12, 0);
+        lv_obj_set_style_pad_right(bubble, 12, 0);
+        lv_obj_set_style_bg_color(
+            bubble, lv_color_hex(is_user ? 0x0C3547 : (is_sys ? 0x111827 : 0x131F36)), 0);
+        lv_obj_set_style_bg_opa(bubble, 235, 0);
+        lv_obj_set_style_border_width(bubble, 1, 0);
+        lv_obj_set_style_border_color(
+            bubble, lv_color_hex(is_user ? 0x22D3EE : (is_sys ? 0x334155 : 0x3B5380)), 0);
+        lv_obj_set_style_border_opa(bubble, 180, 0);
+        lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
+
+        // Do NOT pin a raw lv_font_t* on lbl: LVGL inherits screen's active text_font automatically,
+        // keeping bubble fonts valid across SetTheme() / assets.bin font reloads!
+        lv_obj_t* lbl = lv_label_create(bubble);
+        lv_obj_set_style_text_color(
+            lbl, lv_color_hex(is_user ? 0xE0F9FF : (is_sys ? 0x94A3B8 : 0xF8FAFC)), 0);
+        lv_obj_set_style_text_line_space(lbl, 4, 0);
+        lv_obj_set_width(lbl, LV_SIZE_CONTENT);
+        lv_obj_set_style_max_width(lbl, 322, 0);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(lbl, content);
+
+        lv_obj_scroll_to_view_recursive(row, LV_ANIM_OFF);
+    }
+
+    esp_lcd_touch_handle_t touch_handle_ = nullptr;
+    lv_obj_t* chat_history_box_ = nullptr;
 };
 
 class CustomBacklight : public Backlight {
@@ -163,20 +345,32 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
     Button boot_button_;
+    Button user_button_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
+    esp_timer_handle_t pwr_poll_timer_ = nullptr;
+    std::atomic<bool> pwr_poll_pending_{false};
+    int pwr_pending_clicks_ = 0;
+    int64_t pwr_last_short_ms_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
+            if (holofest::HoloFestManager::GetInstance().IsStageVisible()) {
+                power_save_timer_->WakeUp();
+                return;
+            }
             GetDisplay()->SetPowerSaveMode(true);
             GetBacklight()->SetBrightness(20); });
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness(); });
-        power_save_timer_->OnShutdownRequest([this](){ 
+        power_save_timer_->OnShutdownRequest([this](){
+            if (holofest::HoloFestManager::GetInstance().IsStageVisible()) {
+                return;
+            }
             pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(true);
     }
@@ -230,14 +424,126 @@ private:
             app.ToggleChatState();
         });
 
-#if CONFIG_USE_DEVICE_AEC
         boot_button_.OnDoubleClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            auto& holo = holofest::HoloFestManager::GetInstance();
+            if (holo.IsStageVisible()) {
+                holo.CycleTheme(1);
+                return;
+            }
+#if CONFIG_USE_DEVICE_AEC
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateIdle) {
                 app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
+                return;
             }
-        });
 #endif
+            holo.CycleTheme(1);
+        });
+
+        boot_button_.OnLongPress([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            holofest::HoloFestManager::GetInstance().ToggleStageVisibility();
+        });
+
+        boot_button_.OnMultipleClick(
+            [this]() {
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                holofest::HoloFestManager::GetInstance().HandleDoubleTap();
+            },
+            3);
+
+        // Physical KEY button (GPIO18): Volume Up / Prism Mirror Toggle / HUD Cycle / View Switch
+        user_button_.OnClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            holofest::HoloFestManager::GetInstance().AdjustOutputVolume(10);
+        });
+
+        user_button_.OnDoubleClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            holofest::HoloFestManager::GetInstance().TogglePrismMode();
+        });
+
+        user_button_.OnLongPress([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            holofest::HoloFestManager::GetInstance().CycleHudMode();
+        });
+
+        user_button_.OnMultipleClick(
+            [this]() {
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                holofest::HoloFestManager::GetInstance().SwitchView("toggle", true);
+            },
+            3);
+
+        // Physical PWR button (AXP2101 PEK via I2C 0x49):
+        // Single click = Volume Down (-10%), Double click = Cycle HUD Mode,
+        // ~1.2s Long press = Toggle Prism Mirror (holding 6s retains HW power-off!).
+        esp_timer_create_args_t pwr_timer_args = {
+            .callback = &WaveshareEsp32s3TouchAMOLED2inch16::OnPwrPollTimer,
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "pwr_key_poll",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&pwr_timer_args, &pwr_poll_timer_) == ESP_OK) {
+            esp_timer_start_periodic(pwr_poll_timer_, 75000ULL);  // 75ms lightweight poll
+        }
+    }
+
+    static void OnPwrPollTimer(void* arg) {
+        auto* self = static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(arg);
+        if (self == nullptr || self->pmic_ == nullptr) return;
+        if (self->pwr_poll_pending_.exchange(true)) return;
+        Application::GetInstance().Schedule([self]() {
+            self->PollPwrButton();
+            self->pwr_poll_pending_.store(false);
+        });
+    }
+
+    void PollPwrButton() {
+        if (pmic_ == nullptr) return;
+        const uint8_t ev = pmic_->PollPowerKeyEvents();
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+
+        // AXP2101 INTSTS1 (0x49): Bit 2 (0x04) = PKEY_LONG (~1.0-1.5s), Bit 3 (0x08) = PKEY_SHORT!
+        if (ev & 0x04) {  // AXP2101 PKEY_LONG (~1.0-1.5s hold) -> Toggle Prism Mirror Mode
+            pwr_pending_clicks_ = 0;
+            if (power_save_timer_ != nullptr) power_save_timer_->WakeUp();
+            ESP_LOGI(TAG, "PWR long press (0x%02x) -> TogglePrismMode", ev);
+            holofest::HoloFestManager::GetInstance().TogglePrismMode();
+            return;
+        }
+        if (ev & 0x08) {  // AXP2101 PKEY_SHORT -> Single click Vol -10%, Double click Cycle HUD
+            if (power_save_timer_ != nullptr) power_save_timer_->WakeUp();
+            ++pwr_pending_clicks_;
+            pwr_last_short_ms_ = now_ms;
+            if (pwr_pending_clicks_ >= 2) {
+                pwr_pending_clicks_ = 0;
+                ESP_LOGI(TAG, "PWR double click -> CycleHudMode");
+                holofest::HoloFestManager::GetInstance().CycleHudMode();
+                return;
+            }
+        }
+        if (pwr_pending_clicks_ == 1 && (now_ms - pwr_last_short_ms_) >= 380) {
+            pwr_pending_clicks_ = 0;
+            ESP_LOGI(TAG, "PWR single click -> Volume -10%%");
+            holofest::HoloFestManager::GetInstance().AdjustOutputVolume(-10);
+        }
     }
 
     void InitializeDisplay() {
@@ -275,10 +581,13 @@ private:
         esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
         esp_lcd_panel_invert_color(panel, false);
-        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        // Default ergonomic orientation: Buttons on TOP, Type-C on BOTTOM (MADCTL=0xA0: MV=1, MX=0, MY=1).
+        esp_lcd_panel_swap_xy(panel, true);
+        esp_lcd_panel_mirror(panel, false, true);
         esp_lcd_panel_disp_on_off(panel, true);
         display_ = new CustomLcdDisplay(panel_io, panel,
-                                        DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+                                        DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+                                        /*mirror_x=*/false, /*mirror_y=*/true, /*swap_xy=*/true);
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
     }
@@ -295,9 +604,9 @@ private:
                 .interrupt = 0,
             },
             .flags = {
-                .swap_xy = 0,
+                .swap_xy = 1,
                 .mirror_x = 0,
-                .mirror_y = 0,
+                .mirror_y = 1,
             },
         };
         esp_lcd_panel_io_handle_t tp_io_handle = NULL;
@@ -306,6 +615,9 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle));
         ESP_LOGI(TAG, "Initialize touch controller");
         ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, &tp));
+        if (display_ != nullptr) {
+            display_->SetTouchHandle(tp);
+        }
         const lvgl_port_touch_cfg_t touch_cfg = {
             .disp = lv_display_get_default(),
             .handle = tp,
@@ -324,10 +636,12 @@ private:
                 EnterWifiConfigMode();
                 return true;
             });
+        holofest::RegisterHoloFestMcpTools(mcp_server);
     }
 
 public:
-    WaveshareEsp32s3TouchAMOLED2inch16() : boot_button_(BOOT_BUTTON_GPIO) {
+    WaveshareEsp32s3TouchAMOLED2inch16()
+        : boot_button_(BOOT_BUTTON_GPIO), user_button_(USER_BUTTON_GPIO) {
         InitializePowerSaveTimer();
         InitializeCodecI2c();
 #if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75
@@ -337,6 +651,13 @@ public:
         InitializeSpi();
         InitializeDisplay();
         InitializeTouch();
+        holofest::HoloFestManager::GetInstance().InitializeHardware(
+            i2c_bus_, display_, backlight_,
+            [this](int rot, bool mx, bool my) {
+                if (display_ != nullptr) {
+                    display_->SetPrismTransform(rot, mx, my);
+                }
+            });
         InitializeButtons();
         InitializeTools();
     }
@@ -379,6 +700,11 @@ public:
 
         level = pmic_->GetBatteryLevel();
         return true;
+    }
+
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        holofest::HoloFestManager::GetInstance().StartServices();
     }
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {

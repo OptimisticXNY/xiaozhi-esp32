@@ -174,3 +174,7 @@ dependencies:
   m5stack/m5pm1: ^1.0.7
 
   cube32esp/xpowerslib: ^0.3.3
+  espressif/mdns:
+    version: ^1.8.0
+    rules:
+    - if: target in [esp32s3]
