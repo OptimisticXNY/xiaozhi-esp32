@@ -131,6 +131,12 @@ Use the `release/v6.1` branch rather than the `v6.1` release tag: an ESP32-C3 Wi
 - [MQTT + UDP Hybrid Communication Protocol Document](docs/mqtt-udp.md)
 - [A detailed WebSocket communication protocol document](docs/websocket.md)
 
+## HoloFest (Waveshare ESP32-S3-Touch-AMOLED-2.16)
+
+This fork adds HoloFest, a holographic-prism display mode: festival scenes, clock, weather and an animated pet around the XiaoZhi voice assistant. It is ported from [happydamon/holofest-ai-prism](https://github.com/happydamon/holofest-ai-prism) (MIT) and is not an official XiaoZhi feature.
+
+Documentation (Chinese): [overview](README_zh.md) · [features](docs/功能介绍.md) · [flashing and first use](docs/首次使用教程.md)
+
 ## Large Model Configuration
 
 If you already have a XiaoZhi AI chatbot device and have connected to the official server, you can log in to the [xiaozhi.me](https://xiaozhi.me) console for configuration.
